@@ -1,0 +1,186 @@
+#pragma kernel ClearGrid
+#pragma kernel BuildGrid
+#pragma kernel RenderMap
+#pragma kernel GenerateSubPoints
+
+struct SubPoint { float2 pos; int parentId; float elevation; int isMountain; };
+
+RWStructuredBuffer<SubPoint> _SubPoints;
+StructuredBuffer<float2> _RegionCenters;
+StructuredBuffer<float2> _PlateVectors; 
+StructuredBuffer<int> _FinalPlateIds; 
+
+RWTexture2D<float4> Result;
+RWStructuredBuffer<int> _GridBuffer;      
+RWStructuredBuffer<int> _GridCountBuffer; 
+
+int _Width, _Height, _SubPointCount, _GridRes, _RegionCount;
+float _SeaLevel, _LandMassSize, _PlatesAlpha; 
+float2 _Seed;
+
+float hash(float2 p) {
+    p = float2(dot(p, float2(127.1, 311.7)), dot(p, float2(269.5, 183.3)));
+    return frac(sin(p.x) * 43758.5453123);
+}
+
+float noise(float2 p) {
+    float2 i = floor(p); float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    return lerp(lerp(hash(i + float2(0,0)), hash(i + float2(1,0)), u.x),
+                lerp(hash(i + float2(0,1)), hash(i + float2(1,1)), u.x), u.y);
+}
+
+float fbm(float2 p) {
+    float v = 0.0; float a = 0.5;
+    for (int i = 0; i < 6; i++) {
+        v += a * noise(p);
+        p *= 2.2; a *= 0.5;
+    }
+    return v;
+}
+
+[numthreads(64, 1, 1)]
+void ClearGrid (uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)(_GridRes * _GridRes)) return;
+    _GridCountBuffer[id.x] = 0;
+}
+
+[numthreads(64, 1, 1)]
+void GenerateSubPoints (uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)_SubPointCount) return;
+    float2 uv = _SubPoints[id.x].pos; 
+    float aspect = (float)_Width / _Height;
+    
+    // 1. Ищем два ближайших центра для определения границ регионов
+    float d1 = 1e10, d2 = 1e10;
+    int c1 = 0, c2 = 0;
+    float2 warpedUV = uv + float2(fbm(uv * 4.0 + _Seed), fbm(uv * 4.0 - _Seed)) * 0.07;
+    for(int i = 0; i < _RegionCount; i++) {
+        float2 diff = (warpedUV - _RegionCenters[i]) * float2(aspect, 1.0);
+        float d = dot(diff, diff);
+        if(d < d1) { d2 = d1; c2 = c1; d1 = d; c1 = i; }
+        else if(d < d2) { d2 = d; c2 = i; }
+    }
+    
+    int plate1 = _FinalPlateIds[c1];
+    int plate2 = _FinalPlateIds[c2];
+    _SubPoints[id.x].parentId = plate1;
+    _SubPoints[id.x].isMountain = 0;
+
+    // Базовая генерация высоты (твоя оригинальная)
+    float2 aspectUV = uv * float2(aspect, 1.0);
+    float2 q = float2(fbm(aspectUV + _Seed), fbm(aspectUV + _Seed * 1.6));
+    float2 r = float2(fbm(aspectUV + 4.0 * q + _Seed * 0.5), fbm(aspectUV + 4.0 * q + _Seed * 2.1));
+    float h = fbm((aspectUV + 0.35 * r) * _LandMassSize + _Seed);
+    h = pow(abs(h * 1.15), 1.8); 
+    float2 distToEdge = 0.5 - abs(uv - 0.5);
+    h = saturate(h * smoothstep(0.0, 0.15, min(distToEdge.x, distToEdge.y)));
+
+    // 2. ЛОГИКА "ПОЕДАНИЯ" РЕГИОНОВ ГОРНЫМ ХРЕБТОМ
+    if (plate1 != plate2 && h > _SeaLevel) {
+        float2 v1 = _PlateVectors[plate1];
+        float2 v2 = _PlateVectors[plate2];
+        float2 n = normalize(_RegionCenters[c2] - _RegionCenters[c1]);
+        float collision = dot(v1, n) - dot(v2, n);
+
+        if (collision > 0.15) {
+            float edgeDist = abs(sqrt(d2) - sqrt(d1));
+            
+            // 1. УМЕНЬШАЕМ ШИРИНУ ЗАХВАТА: 
+            // 0.02 вместо 0.05 сделает хребет в 2.5 раза уже
+            float maxMountainWidth = 0.022; 
+            
+            if (edgeDist < maxMountainWidth) {
+                // 2. ЭКСПОНЕНЦИАЛЬНЫЙ СПАД: 
+                // pow(..., 3.0) сделает подножия гор очень узкими, а пики острыми
+                float mntLift = pow(1.0 - edgeDist / maxMountainWidth, 3.0) * collision;
+                
+                // Помечаем горой только самый центр столкновения
+                if (edgeDist < maxMountainWidth * 0.7) _SubPoints[id.x].isMountain = 1;
+
+                // 3. УМЕНЬШАЕМ АМПЛИТУДУ: 
+                // множитель 0.2 вместо 0.25-0.3, чтобы горы не были "до неба"
+                h = saturate(h + mntLift * (0.2 + fbm(uv * 30.0) * 0.4));
+            }
+        }
+    }
+    _SubPoints[id.x].elevation = h;
+}
+
+[numthreads(64, 1, 1)]
+void BuildGrid (uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)_SubPointCount) return;
+    float2 uv = _SubPoints[id.x].pos;
+    int gx = clamp((int)(uv.x * _GridRes), 0, _GridRes - 1);
+    int gy = clamp((int)(uv.y * _GridRes), 0, _GridRes - 1);
+    int count;
+    InterlockedAdd(_GridCountBuffer[gy * _GridRes + gx], 1, count);
+    if (count < 64) _GridBuffer[(gy * _GridRes + gx) * 64 + count] = id.x;
+}
+
+[numthreads(8, 8, 1)]
+void RenderMap (uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)_Width || id.y >= (uint)_Height) return;
+    float2 uv = float2(id.xy) / float2(_Width, _Height);
+    float aspect = (float)_Width / _Height;
+    
+    float d1 = 1e10, d2 = 1e10;
+    int idx1 = -1, idx2 = -1;
+    int gx = (int)(uv.x * _GridRes); int gy = (int)(uv.y * _GridRes);
+
+    // Стандартный поиск двух ближайших точек для поиска границы
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            int cellIdx = clamp(gy + y, 0, _GridRes - 1) * _GridRes + clamp(gx + x, 0, _GridRes - 1);
+            int count = min(_GridCountBuffer[cellIdx], 64);
+            for (int i = 0; i < count; i++) {
+                int ptIdx = _GridBuffer[cellIdx * 64 + i];
+                float2 diff = (uv - _SubPoints[ptIdx].pos) * float2(aspect, 1.0);
+                float d = dot(diff, diff);
+                if (d < d1) { d2 = d1; idx2 = idx1; d1 = d; idx1 = ptIdx; }
+                else if (d < d2) { d2 = d; idx2 = ptIdx; }
+            }
+        }
+    }
+
+    if (idx1 == -1) return;
+    SubPoint sp1 = _SubPoints[idx1];
+
+    // --- ЛОГИКА ИЗ RED BLOB GAMES ---
+    // 1. Вычисляем расстояние до границы ячейки (0 в центре, 1 на границе)
+    // Это и есть наше "дистанционное поле"
+    float distToEdge = sqrt(d1) / (sqrt(d1) + sqrt(d2)); 
+    
+    // 2. Базовая высота (центр ячейки)
+    float baseH = sp1.elevation; 
+    
+    // 3. Формируем "купол" или "впадину" внутри ячейки
+    // Если это гора, мы делаем подъем к центру. Если равнина - сглаживаем к краям.
+    float shape = cos(distToEdge * 3.14159); // Плавный холм внутри ячейки
+    float h = baseH * (0.8 + 0.2 * shape);
+
+    // 4. Тектонический шум (FBM), смешанный с дистанционным полем
+    // Это уберет геометрическую правильность и сделает берега ломаными
+    float noise = fbm(uv * _LandMassSize + _Seed);
+    h = lerp(h, noise * baseH, 0.4);
+
+    // Ограничиваем, чтобы не было диких пиков
+    h = saturate(h);
+
+    // --- РАСКРАСКА (по твоей логике, но на основе ПЛАВНОЙ h) ---
+    float3 col;
+    if (h > _SeaLevel) {
+        // Плавный переход трава -> скалы -> снег
+        float t = (h - _SeaLevel) / (1.0 - _SeaLevel);
+        col = lerp(float3(0.2, 0.4, 0.1), float3(0.4, 0.3, 0.2), smoothstep(0.3, 0.6, t));
+        col = lerp(col, float3(1, 1, 1), smoothstep(0.7, 0.9, t));
+        
+        // Добавляем микро-затенение (Hillshading)
+        float shading = dot(normalize(uv - sp1.pos), float2(-1, 1));
+        col *= (0.9 + 0.2 * shading);
+    } else {
+        col = lerp(float3(0.05, 0.1, 0.3), float3(0.1, 0.4, 0.6), h / _SeaLevel);
+    }
+
+    Result[id.xy] = float4(col, h);
+}

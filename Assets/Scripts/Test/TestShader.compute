@@ -1,0 +1,170 @@
+Shader "Custom/ProvinceShader"
+{
+    Properties
+    {
+        _ProvinceCount ("Province Count", Float) = 100
+        _NoiseScale ("Noise Scale", Float) = 0.03
+        _NoiseStrength ("Noise Strength", Float) = 12
+        _Seed ("Seed", Float) = 0
+        _OwnerDataTex ("Owner Data", 2D) = "white" {}
+    }
+
+    SubShader
+    {
+        Tags { "RenderType"="Opaque" }
+        LOD 100
+
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #include "UnityCG.cginc"
+
+            struct appdata
+            {
+                float4 vertex : POSITION;
+                float2 uv : TEXCOORD0;
+            };
+
+            struct v2f
+            {
+                float2 uv : TEXCOORD0;
+                float4 vertex : SV_POSITION;
+            };
+
+            float _ProvinceCount;
+            float _NoiseScale;
+            float _NoiseStrength;
+            float _Seed;
+            sampler2D _OwnerDataTex;
+            
+            float4 _CountryColors[10];
+
+            v2f vert (appdata v)
+            {
+                v2f o;
+                o.vertex = UnityObjectToClipPos(v.vertex);
+                o.uv = v.uv;
+                return o;
+            }
+
+            float random(float2 st, float seed)
+            {
+                return frac(sin(dot(st + seed, float2(12.9898, 78.233))) * 43758.5453123);
+            }
+
+            float2 getProvinceCenter(int index, float2 resolution)
+            {
+                int cols = 15;
+                int rows = ceil(_ProvinceCount / cols);
+                
+                float col = index % cols;
+                float row = floor(index / cols);
+                
+                float cellWidth = 1.0 / cols;
+                float cellHeight = 1.0 / rows;
+                
+                float randX = random(float2(col, row) + _Seed, _Seed);
+                float randY = random(float2(row, col) + _Seed, _Seed + 1);
+                
+                float x = (col + 0.2 + randX * 0.6) * cellWidth;
+                float y = (row + 0.2 + randY * 0.6) * cellHeight;
+                
+                return float2(x, y) * resolution;
+            }
+
+            float2 warpPosition(float2 pos, float2 uv, float resolution)
+            {
+                float nx = sin(uv.x * _NoiseScale * 10 + _Seed) * cos(uv.y * _NoiseScale * 10);
+                float ny = cos(uv.x * _NoiseScale * 10) * sin(uv.y * _NoiseScale * 10 + _Seed);
+                return pos + float2(nx, ny) * _NoiseStrength;
+            }
+
+            int getProvinceOwner(int provinceIndex)
+            {
+                // Читаем владельца из текстуры (1 пиксель = 1 провинция)
+                float u = (provinceIndex % 256) / 256.0;
+                float v = floor(provinceIndex / 256.0) / 256.0;
+                float4 data = tex2Dlod(_OwnerDataTex, float4(u, v, 0, 0));
+                return (int)(data.r * 255);
+            }
+
+            fixed4 frag (v2f i) : SV_Target
+            {
+                float2 uv = i.uv;
+                float2 resolution = float2(_ScreenParams.x, _ScreenParams.y);
+                float2 pixelPos = uv * resolution;
+                
+                float2 warpedPos = warpPosition(pixelPos, uv, resolution.x);
+                
+                float minDist = 100000.0;
+                int closestProvince = 0;
+                
+                for (int p = 0; p < 200; p++)
+                {
+                    if (p >= _ProvinceCount) break;
+                    
+                    float2 center = getProvinceCenter(p, resolution);
+                    float dist = distance(warpedPos, center);
+                    
+                    if (dist < minDist)
+                    {
+                        minDist = dist;
+                        closestProvince = p;
+                    }
+                }
+                
+                bool isBorder = false;
+                
+                for (int ox = -1; ox <= 1; ox++)
+                {
+                    for (int oy = -1; oy <= 1; oy++)
+                    {
+                        if (ox == 0 && oy == 0) continue;
+                        
+                        float2 testPos = pixelPos + float2(ox, oy) * 2;
+                        float2 testWarped = warpPosition(testPos, uv + float2(ox, oy)/resolution, resolution.x);
+                        
+                        float testMinDist = 100000.0;
+                        int testClosest = 0;
+                        
+                        for (int p = 0; p < 200; p++)
+                        {
+                            if (p >= _ProvinceCount) break;
+                            
+                            float2 center = getProvinceCenter(p, resolution);
+                            float dist = distance(testWarped, center);
+                            
+                            if (dist < testMinDist)
+                            {
+                                testMinDist = dist;
+                                testClosest = p;
+                            }
+                        }
+                        
+                        if (testClosest != closestProvince)
+                        {
+                            isBorder = true;
+                        }
+                    }
+                }
+                
+                if (isBorder)
+                {
+                    return fixed4(0, 0, 0, 1);
+                }
+                
+                int ownerId = getProvinceOwner(closestProvince);
+                
+                if (ownerId > 0 && ownerId <= 10)
+                {
+                    return _CountryColors[ownerId - 1];
+                }
+                
+                return fixed4(1, 1, 1, 1);
+            }
+            ENDCG
+        }
+    }
+}
